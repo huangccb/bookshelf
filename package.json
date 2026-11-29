@@ -1,6 +1,6 @@
 {
   "name": "arknights-bookshelf",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "共享书架：多格式电子书在线阅读，带 /admin 后台控制面板",
   "main": "server.js",
   "scripts": {

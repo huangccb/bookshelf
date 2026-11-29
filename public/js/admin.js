@@ -55,6 +55,12 @@ function escapeAttr(text) {
     .replace(/'/g, '&#39;');
 }
 
+// 系列：空白系列显示为未命名系列，没有系列即单行本
+function seriesText(book) {
+  if (!book || !book.series_id) return '单行本';
+  return book.series || '未命名系列';
+}
+
 function formatSize(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return n + ' B';
@@ -325,8 +331,8 @@ function viewBooks() {
   const list = filteredBooks();
 
   const rows = list.map(book => {
-    const volume = book.series
-      ? escapeHtml(book.series) + (book.volume_number ? ` 第 ${escapeHtml(book.volume_number)} 卷` : '')
+    const volume = book.series_id
+      ? escapeHtml(seriesText(book)) + (book.volume_number ? ` 第 ${escapeHtml(book.volume_number)} 卷` : '')
       : (book.volume_number ? `第 ${escapeHtml(book.volume_number)} 卷` : '单行本');
     return `
       <tr data-id="${book.id}">
@@ -645,7 +651,7 @@ function confirmDialog({ title, html, confirmText, danger, onConfirm }) {
 function openDetail(book) {
   const fields = [
     ['作者', book.author || '—'],
-    ['系列', book.series || '单行本'],
+    ['系列', seriesText(book)],
     ['卷号', book.volume_number ? String(book.volume_number) : '—'],
     ['格式', (book.format || '—').toUpperCase()],
     ['文件大小', formatSize(book.file_size)],
@@ -694,7 +700,8 @@ function openEdit(book) {
       <div class="form-row">
         <div class="form-group">
           <label>系列名</label>
-          <input type="text" id="edit-series" value="${escapeAttr(book.series || '')}" placeholder="留空表示单行本" />
+          <input type="text" id="edit-series" value="${escapeAttr(book.series || '')}" placeholder="${book.series_id ? '填其它名字则归入该系列，留空则移出' : '留空表示单行本'}" />
+          ${book.series_id && !book.series ? '<div class="upload-hint">当前是未命名系列，留空不会改动系列</div>' : ''}
         </div>
         <div class="form-group">
           <label>卷号</label>
@@ -806,7 +813,7 @@ function openBatch() {
             </div>
           </div>
         </td>
-        <td class="admin-muted">${escapeHtml(book.series || '单行本')}</td>
+        <td class="admin-muted">${escapeHtml(seriesText(book))}</td>
         <td class="admin-mono">${formatSize(book.file_size)}</td>
       </tr>
     `).join('');

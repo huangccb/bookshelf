@@ -210,10 +210,35 @@ test('封面提取与上传', async (t) => {
       assert.match(data.error, /书名或系列/);
     });
 
-    await t.test('系列列表返回已有系列名', async () => {
+    await t.test('系列列表返回已有系列', async () => {
       const res = await jsonRequest('/api/series', { token: adminToken });
       assert.equal(res.status, 200);
-      assert.ok(res.data.series.includes('测试系列'));
+      assert.ok(Array.isArray(res.data));
+      const hit = res.data.find(item => item.name === '测试系列');
+      assert.ok(hit, '应包含「测试系列」');
+      assert.equal(hit.title, '测试系列');
+      assert.ok(hit.book_count >= 1);
+    });
+
+    await t.test('重命名系列会同步到系列下的书', async () => {
+      const list = await jsonRequest('/api/series', { token: adminToken });
+      const target = list.data.find(item => item.name === '测试系列');
+      assert.ok(target);
+      const renamed = await jsonRequest('/api/series/' + target.id, {
+        method: 'PUT',
+        token: adminToken,
+        body: { name: '改过的系列' }
+      });
+      assert.equal(renamed.status, 200);
+      assert.equal(renamed.data.name, '改过的系列');
+      const again = await jsonRequest('/api/series', { token: adminToken });
+      assert.ok(again.data.find(item => item.name === '改过的系列'));
+      // 还原，后面的用例仍按原名查找
+      await jsonRequest('/api/series/' + target.id, {
+        method: 'PUT',
+        token: adminToken,
+        body: { name: '测试系列' }
+      });
     });
 
     await t.test('封面地址失败时回退到 EPUB 内嵌封面', async () => {

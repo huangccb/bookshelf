@@ -125,6 +125,105 @@ function seedAdmin() {
 }
 seedAdmin();
 
+// ---------- 系列 ----------
+// 系列是独立记录，名字允许为空（批量导入默认建一个空白系列）。
+// 书籍只保存 series_id，系列改一次名，下面的书一起改。
+
+const SERIES_NAME_MAX = 60;
+
+function seriesIndex() {
+  const map = new Map();
+  for (const s of db.get('series')) map.set(s.id, s);
+  return map;
+}
+
+// 对外的系列名：空白系列显示为「未命名系列」
+function seriesTitle(series) {
+  const name = String((series && series.name) || '').trim();
+  return name || '未命名系列';
+}
+
+function cleanSeriesName(name) {
+  return String(name == null ? '' : name).trim().slice(0, SERIES_NAME_MAX);
+}
+
+function findSeriesByName(name) {
+  const target = cleanSeriesName(name);
+  return db.get('series').find(s => cleanSeriesName(s.name) === target) || null;
+}
+
+function createSeries(name, userId) {
+  const series = {
+    id: uuidv4(),
+    name: cleanSeriesName(name),
+    created_by: userId || '',
+    created_at: new Date().toISOString()
+  };
+  db.insert('series', series);
+  return series;
+}
+
+// 有名字就复用同名系列，没名字（空白系列）每次新建
+function ensureSeries(name, userId) {
+  const clean = cleanSeriesName(name);
+  if (clean) {
+    const existing = findSeriesByName(clean);
+    if (existing) return existing;
+  }
+  return createSeries(clean, userId);
+}
+
+// 书籍对外输出时带上系列名，前端不必再查表
+function withSeries(books) {
+  const map = seriesIndex();
+  return books.map(book => {
+    const series = book.series_id ? map.get(book.series_id) : null;
+    const record = Object.assign({}, book);
+    delete record.series;
+    return Object.assign(record, {
+      series_id: series ? series.id : '',
+      series: series ? String(series.name || '') : ''
+    });
+  });
+}
+
+// 旧数据里 series 是一个字符串，启动时收拢成系列记录
+function migrateSeries() {
+  const raw = db.load();
+  const books = raw.books || [];
+  if (!books.some(b => Object.prototype.hasOwnProperty.call(b, 'series'))) return;
+  if (!Array.isArray(raw.series)) raw.series = [];
+
+  const byName = new Map();
+  raw.series.forEach(s => byName.set(cleanSeriesName(s.name), s));
+
+  let created = 0;
+  for (const book of books) {
+    const name = cleanSeriesName(book.series);
+    if (name) {
+      let series = byName.get(name);
+      if (!series) {
+        series = {
+          id: uuidv4(),
+          name,
+          // 迁移出来的系列记在最早一本书的上传者名下，原作者就能重命名
+          created_by: book.created_by || '',
+          created_at: book.created_at || new Date().toISOString()
+        };
+        raw.series.push(series);
+        byName.set(name, series);
+        created++;
+      }
+      book.series_id = series.id;
+    }
+    delete book.series;
+  }
+
+  db.save(raw);
+  console.log(`[Series] 已把 ${books.length} 本书的系列名收拢为系列记录，新建 ${created} 个系列`);
+}
+migrateSeries();
+
 // ---------- 鉴权 ----------
 
 async function attachUser(req, res, next) {
@@ -199,6 +298,12 @@ function canDeleteBook(user) {
   return !!user && user.role === 'admin';
 }
 
+// 系列改名只给管理员与系列创建者，这里提前算好，前端据此决定要不要显示按钮
+function canEditSeries(user, series) {
+  if (!user || !series) return false;
+  return user.role === 'admin' || series.created_by === user.id;
+}
+
 // ---------- 上传 ----------
 
 const BOOK_EXTENSIONS = ['.epub', '.pdf', '.txt', '.docx', '.mobi', '.azw3'];
@@ -212,6 +317,8 @@ const COVER_EXT_BY_MIME = {
   'image/webp': '.webp',
   'image/gif': '.gif'
 };
+// 批量导入复用同一份书籍格式清单
+const ALLOWED_EXTENSIONS = BOOK_EXTENSIONS;
 
 const storage = multer.diskStorage({
   // 书籍文件进 uploads，封面临时文件先放 covers，写入记录后再改成书籍专属文件名
@@ -498,7 +605,7 @@ app.get('/api/admin/stats', authenticateToken, requireAdmin, (req, res) => {
 // 兼容旧接口：后台书籍列表与普通列表一致，额外带上传者邮箱
 app.get('/api/admin/books', authenticateToken, requireAdmin, (req, res) => {
   const users = db.get('users');
-  const books = db.get('books').map(b => {
+  const books = withSeries(db.get('books')).map(b => {
     const owner = users.find(u => u.id === b.created_by);
     const { file_path, ...rest } = b;
     return Object.assign({}, rest, {
@@ -634,6 +741,133 @@ function removeBookFiles(book) {
   epubZipCache.delete(book.id);
 }
 
+// ---------- 批量导入 ----------
+
+// 批量导入不按扩展名拒收整批，先在磁盘上收下再逐个判断，方便把「格式不支持」也报给用户
+const BATCH_MAX_FILES = 200;
+const batchUpload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024, files: BATCH_MAX_FILES }
+});
+
+// multer（busboy）按 latin1 解码上传文件名，中文会变成乱码；这里还原成 UTF-8
+function decodeOriginalName(name) {
+  const raw = String(name || '');
+  const fixed = Buffer.from(raw, 'latin1').toString('utf8');
+  return fixed.includes('\uFFFD') ? raw : fixed;
+}
+
+// 书名直接取原文件名：去掉扩展名、去掉首尾空白
+function titleFromFilename(filename) {
+  const base = path.basename(decodeOriginalName(filename));
+  const ext = path.extname(base);
+  return (ext ? base.slice(0, -ext.length) : base).trim() || '未命名文档';
+}
+
+// 同名判断忽略大小写和多余空白
+function titleKey(title) {
+  return String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function dropUpload(file) {
+  if (!file || !file.path) return;
+  try { fs.unlinkSync(file.path); } catch (e) {}
+}
+
+app.post('/api/books/import', authenticateToken, batchUpload.array('files', BATCH_MAX_FILES), (req, res) => {
+  const files = req.files || [];
+  if (files.length === 0) return res.status(400).json({ error: '请选择要导入的文件' });
+  const body = req.body || {};
+
+  // 同名书籍：skip = 跳过，import = 仍然导入（同一个系列里可以有同名文件）
+  const duplicateMode = body.duplicate_mode === 'import' ? 'import' : 'skip';
+  const seriesMode = ['new', 'existing', 'none'].includes(body.series_mode) ? body.series_mode : 'new';
+
+  // 先把系列定下来：系列不存在就整批退回，不留下半截数据
+  let series = null;
+  let seriesCreated = false;
+  if (seriesMode === 'existing') {
+    series = db.get('series').find(s => s.id === body.series_id) || null;
+    if (!series) {
+      files.forEach(dropUpload);
+      return res.status(400).json({ error: '选择的系列不存在' });
+    }
+  } else if (seriesMode === 'new') {
+    // 默认系列名留空，即一个空白系列，导入后可随时重命名
+    const name = cleanSeriesName(body.series_name);
+    const existing = name ? findSeriesByName(name) : null;
+    if (existing) {
+      series = existing;
+    } else {
+      series = createSeries(name, req.user.id);
+      seriesCreated = true;
+    }
+  }
+
+  const knownTitles = new Set(db.get('books').map(b => titleKey(b.title)));
+  const imported = [];
+  const skipped = [];
+
+  for (const file of files) {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+      dropUpload(file);
+      skipped.push({ title: titleFromFilename(file.originalname), reason: '格式不支持' });
+      continue;
+    }
+    const title = titleFromFilename(file.originalname);
+    if (duplicateMode !== 'import' && knownTitles.has(titleKey(title))) {
+      dropUpload(file);
+      skipped.push({ title, reason: '同名' });
+      continue;
+    }
+    const book = {
+      id: uuidv4(),
+      title,
+      author: '',
+      series_id: series ? series.id : '',
+      volume_number: 0,
+      description: '',
+      publish_year: '',
+      publisher: '',
+      isbn: '',
+      cover: '',
+      format: ext.replace('.', ''),
+      file_path: file.filename,
+      file_size: file.size,
+      created_by: req.user.id,
+      created_at: new Date().toISOString()
+    };
+    db.insert('books', book);
+    knownTitles.add(titleKey(title));
+    imported.push({
+      id: book.id,
+      title,
+      format: book.format,
+      file_size: book.file_size,
+      series_id: book.series_id
+    });
+  }
+
+  // 一本都没导进来时，把这次新建的空系列收回去，避免留下空壳
+  if (series && seriesCreated && imported.length === 0
+      && !db.get('books').some(b => b.series_id === series.id)) {
+    db.remove('series', s => s.id === series.id);
+    series = null;
+  }
+
+  res.json({
+    series: series ? {
+      id: series.id,
+      name: String(series.name || ''),
+      title: seriesTitle(series),
+      book_count: db.get('books').filter(b => b.series_id === series.id).length
+    } : null,
+    imported,
+    skipped
+  });
+});
+
 app.post('/api/books', authenticateToken, upload.fields([
   { name: 'file', maxCount: 1 },
   { name: 'cover_file', maxCount: 1 }
@@ -665,7 +899,7 @@ app.post('/api/books', authenticateToken, upload.fields([
     id,
     title: titleText || seriesText,
     author: author || '',
-    series: seriesText,
+    series_id: seriesText ? ensureSeries(seriesText, req.user.id).id : '',
     volume_number: parseInt(volume_number) || 0,
     description: description || '',
     publish_year: publish_year || '',
@@ -718,11 +952,13 @@ app.post('/api/books', authenticateToken, upload.fields([
   }
 
   db.insert('books', book);
+  const seriesRecord = book.series_id ? seriesIndex().get(book.series_id) : null;
   res.json({
     id,
     title: book.title,
     author,
-    series: book.series,
+    series_id: book.series_id,
+    series: seriesRecord ? String(seriesRecord.name || '') : '',
     volume_number: book.volume_number,
     format,
     file_size: book.file_size,
@@ -733,34 +969,75 @@ app.post('/api/books', authenticateToken, upload.fields([
 });
 
 app.get('/api/books', authenticateToken, (req, res) => {
-  const books = db.get('books').sort((a, b) => {
+  const map = seriesIndex();
+  const books = withSeries(db.get('books')).sort((a, b) => {
     if (a.series !== b.series) return (a.series || '').localeCompare(b.series || '');
     return (a.volume_number || 0) - (b.volume_number || 0);
   }).map(b => Object.assign({}, b, {
     can_edit: canEditBook(req.user, b),
-    can_delete: canDeleteBook(req.user)
+    can_delete: canDeleteBook(req.user),
+    can_edit_series: canEditSeries(req.user, map.get(b.series_id))
   }));
   res.json(books);
 });
 
-// 已有系列名列表：上传页用来提供可点击的系列选项
+// ---------- 系列 ----------
+
+// 系列列表：带书籍数量，上传页、导入页与书籍详情都用它选择系列
 app.get('/api/series', authenticateToken, (req, res) => {
-  const series = Array.from(new Set(
-    db.get('books')
-      .map(b => String(b.series || '').trim())
-      .filter(Boolean)
-  ));
-  series.sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
-  res.json({ series });
+  const counts = new Map();
+  for (const book of db.get('books')) {
+    if (book.series_id) counts.set(book.series_id, (counts.get(book.series_id) || 0) + 1);
+  }
+  const list = db.get('series').map(s => ({
+    id: s.id,
+    name: String(s.name || ''),
+    title: seriesTitle(s),
+    book_count: counts.get(s.id) || 0,
+    can_edit: req.user.role === 'admin' || s.created_by === req.user.id,
+    created_at: s.created_at || ''
+  })).sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN'));
+  res.json(list);
+});
+
+// 新建系列：名字可以留空，得到的就是一个空白系列
+app.post('/api/series', authenticateToken, (req, res) => {
+  const raw = (req.body || {}).name;
+  const name = cleanSeriesName(raw);
+  if (name.length > SERIES_NAME_MAX) {
+    return res.status(400).json({ error: `系列名不能超过 ${SERIES_NAME_MAX} 个字符` });
+  }
+  const existing = name ? findSeriesByName(name) : null;
+  const series = existing || createSeries(name, req.user.id);
+  res.json({ id: series.id, name: String(series.name || ''), title: seriesTitle(series), book_count: 0 });
+});
+
+// 重命名系列：管理员或系列创建者可以改，改完下面所有书一起显示新名字
+app.put('/api/series/:id', authenticateToken, (req, res) => {
+  const series = db.get('series').find(s => s.id === req.params.id);
+  if (!series) return res.status(404).json({ error: '系列不存在' });
+  if (req.user.role !== 'admin' && series.created_by !== req.user.id) {
+    return res.status(403).json({ error: '只能重命名自己创建的系列' });
+  }
+  const name = cleanSeriesName((req.body || {}).name);
+  if (name) {
+    const clash = db.get('series').find(s => s.id !== series.id && cleanSeriesName(s.name) === name);
+    if (clash) return res.status(409).json({ error: `「${name}」系列已存在` });
+  }
+  db.update('series', s => s.id === series.id, s => Object.assign({}, s, { name }));
+  const updated = db.get('series').find(s => s.id === series.id);
+  res.json({ id: updated.id, name: String(updated.name || ''), title: seriesTitle(updated) });
 });
 
 app.get('/api/books/:id', authenticateToken, (req, res) => {
-  const book = db.get('books').find(b => b.id === req.params.id);
-  if (!book) return res.status(404).json({ error: '书籍不存在' });
+  const raw = db.get('books').find(b => b.id === req.params.id);
+  if (!raw) return res.status(404).json({ error: '书籍不存在' });
+  const book = withSeries([raw])[0];
   const { file_path, ...rest } = book;
   res.json(Object.assign({}, rest, {
     can_edit: canEditBook(req.user, book),
-    can_delete: canDeleteBook(req.user)
+    can_delete: canDeleteBook(req.user),
+    can_edit_series: canEditSeries(req.user, seriesIndex().get(book.series_id))
   }));
 });
 
@@ -772,10 +1049,27 @@ app.put('/api/books/:id', authenticateToken, async (req, res) => {
   }
   const b = req.body || {};
   const patch = {};
-  for (const key of ['title', 'author', 'series', 'description', 'publish_year', 'publisher', 'isbn', 'pages']) {
+  for (const key of ['title', 'author', 'description', 'publish_year', 'publisher', 'isbn', 'pages']) {
     if (typeof b[key] === 'string') patch[key] = b[key];
   }
   if (b.volume_number !== undefined) patch.volume_number = parseInt(b.volume_number) || 0;
+
+  // 系列：series_id 为准（空值 = 移出系列）；只给名字时按名字找或新建，兼容旧表单
+  const map = seriesIndex();
+  const currentSeries = book.series_id ? map.get(book.series_id) : null;
+  const currentName = currentSeries ? String(currentSeries.name || '') : '';
+  if (b.series_id !== undefined) {
+    const nextId = b.series_id == null ? '' : String(b.series_id);
+    if (!nextId) {
+      patch.series_id = '';
+    } else {
+      const target = map.get(nextId);
+      if (!target) return res.status(404).json({ error: '系列不存在' });
+      patch.series_id = target.id;
+    }
+  } else if (typeof b.series === 'string' && b.series.trim() !== currentName) {
+    patch.series_id = b.series.trim() ? ensureSeries(b.series, req.user.id).id : '';
+  }
 
   if (b.cover_url) {
     try {
@@ -785,8 +1079,12 @@ app.put('/api/books/:id', authenticateToken, async (req, res) => {
       return res.status(502).json({ error: '封面保存失败：' + e.message });
     }
   }
-  db.update('books', x => x.id === book.id, x => Object.assign({}, x, patch));
-  const updated = db.get('books').find(x => x.id === book.id);
+  db.update('books', x => x.id === book.id, x => {
+    const next = Object.assign({}, x, patch);
+    delete next.series;
+    return next;
+  });
+  const updated = withSeries([db.get('books').find(x => x.id === book.id)])[0];
   const { file_path, ...rest } = updated;
   res.json(rest);
 });
@@ -979,7 +1277,7 @@ function readPaging(req) {
 // 历史阅读记录：按最近阅读时间倒序
 app.get('/api/history', authenticateToken, (req, res) => {
   const { limit, offset } = readPaging(req);
-  const books = db.get('books');
+  const books = withSeries(db.get('books'));
   const bookMap = new Map(books.map(b => [b.id, b]));
   const rows = db.get('reading_progress').filter(p => p.user_id === req.user.id);
 
@@ -1006,7 +1304,7 @@ app.get('/api/history', authenticateToken, (req, res) => {
 // 我上传的书籍：按上传时间倒序
 app.get('/api/my-books', authenticateToken, (req, res) => {
   const { limit, offset } = readPaging(req);
-  const mine = db.get('books')
+  const mine = withSeries(db.get('books'))
     .filter(b => b.created_by === req.user.id)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   res.json({
