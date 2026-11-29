@@ -26,15 +26,15 @@ function load() {
         console.warn('[DB] 迁移旧 data.json 失败:', e.message);
       }
     } else {
-      return { users: [], books: [], reading_progress: [] };
+      return { users: [], books: [], reading_progress: [], series: [] };
     }
   }
   try {
     const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-    return Object.assign({ users: [], books: [], reading_progress: [] }, data);
+    return Object.assign({ users: [], books: [], reading_progress: [], series: [] }, data);
   } catch (e) {
     console.warn('[DB] data.json 解析失败，已按空数据库处理:', e.message);
-    return { users: [], books: [], reading_progress: [] };
+    return { users: [], books: [], reading_progress: [], series: [] };
   }
 }
 

@@ -14,7 +14,10 @@ const state = {
   history: [],
   historyTotal: 0,
   myBooks: [],
-  myBooksTotal: 0
+  myBooksTotal: 0,
+  seriesList: [],
+  importFiles: [],
+  importBusy: false
 };
 
 // 读取阅读偏好，并迁移旧版主题名与行距数值
@@ -134,6 +137,9 @@ function render() {
     case '/upload':
       renderUpload(app);
       break;
+    case '/import':
+      renderImport(app);
+      break;
     case '/reader':
       renderReader(app);
       break;
@@ -205,6 +211,7 @@ function topBar() {
       <div class="nav-links">
         ${userChip()}
         <a class="btn" href="/">书架</a>
+        <a class="btn" href="#/import">批量导入</a>
         <a class="btn" href="#/upload">上传书籍</a>
         <button class="btn btn-danger" onclick="logout()">退出</button>
       </div>
@@ -239,25 +246,32 @@ function userChip() {
 
 // ---------- 书架 ----------
 
-// 把书按系列归并：一个系列 = 一个条目，用第 1 本书（有封面的优先）代表它
+// 系列名的显示值：空白系列还没起名字，统一显示为未命名系列
+function seriesLabel(name) {
+  const text = String(name == null ? '' : name).trim();
+  return text || '未命名系列';
+}
+
+// 系列按 id 归并：空白系列也有自己的 id，不会和单行本混在一起
 function buildEntries(books) {
   const seriesMap = new Map();
   const singles = [];
   books.forEach(book => {
-    if (book.series) {
-      if (!seriesMap.has(book.series)) seriesMap.set(book.series, []);
-      seriesMap.get(book.series).push(book);
+    if (book.series_id) {
+      if (!seriesMap.has(book.series_id)) seriesMap.set(book.series_id, []);
+      seriesMap.get(book.series_id).push(book);
     } else {
       singles.push(book);
     }
   });
 
   const entries = [];
-  seriesMap.forEach((vols, name) => {
+  seriesMap.forEach((vols, id) => {
     vols.sort((a, b) => (a.volume_number || 0) - (b.volume_number || 0));
     entries.push({
       type: 'series',
-      name,
+      id,
+      name: seriesLabel(vols[0].series),
       books: vols,
       first: vols[0],
       cover: vols.find(b => b.cover) || vols[0]
@@ -407,12 +421,12 @@ async function renderBookDetail(container) {
       return;
     }
 
-    const isSeries = !!current.series;
+    const isSeries = !!current.series_id;
     const volumes = isSeries
-      ? books.filter(b => b.series === current.series).sort((a, b) => (a.volume_number || 0) - (b.volume_number || 0))
+      ? books.filter(b => b.series_id === current.series_id).sort((a, b) => (a.volume_number || 0) - (b.volume_number || 0))
       : [current];
     const coverBook = current.cover ? current : (volumes.find(b => b.cover) || current);
-    const title = isSeries ? current.series : current.title;
+    const title = isSeries ? seriesLabel(current.series) : current.title;
 
     const volumeRows = volumes.map(book => {
       const vol = book.volume_number ? `第 ${book.volume_number} 卷` : '全一册';
@@ -429,6 +443,7 @@ async function renderBookDetail(container) {
           <span class="col-actions">
             <button class="btn btn-primary btn-sm" onclick="navigate('/reader/${book.id}')">阅读</button>
             <button class="btn btn-sm" onclick="downloadBook('${book.id}', '${safeFilename(book)}')">下载</button>
+            ${isSeries && book.can_edit ? `<button class="btn btn-sm" onclick="removeFromSeries('${book.id}')">移出系列</button>` : ''}
           </span>
         </div>
       `;
@@ -449,12 +464,24 @@ async function renderBookDetail(container) {
               <div><dt>出版年</dt><dd>${escapeHtml(current.publish_year || '—')}</dd></div>
               <div><dt>出版社</dt><dd>${escapeHtml(current.publisher || '—')}</dd></div>
               <div><dt>ISBN</dt><dd>${escapeHtml(current.isbn || '—')}</dd></div>
-              <div><dt>系列</dt><dd>${escapeHtml(isSeries ? current.series : '单行本')}</dd></div>
+              <div><dt>系列</dt><dd>${escapeHtml(isSeries ? seriesLabel(current.series) : '单行本')}</dd></div>
             </dl>
             <div class="book-detail-actions">
               <button class="btn btn-primary" onclick="navigate('/reader/${current.id}')">阅读</button>
               <button class="btn" onclick="downloadBook('${current.id}', '${safeFilename(current)}')">下载</button>
             </div>
+            ${current.can_edit ? `
+              <div class="series-bar">
+                <div class="series-bar-text">
+                  <span class="series-bar-label">系列</span>
+                  <span class="series-bar-name">${escapeHtml(isSeries ? seriesLabel(current.series) : '单行本')}</span>
+                </div>
+                <div class="series-bar-actions">
+                  ${isSeries && current.can_edit_series ? `<button class="btn btn-sm" onclick="openSeriesRename('${current.series_id}')">重命名系列</button>` : ''}
+                  <button class="btn btn-sm" onclick="openSeriesPicker('${current.id}')">${isSeries ? '调整系列' : '加入系列'}</button>
+                </div>
+              </div>
+            ` : ''}
             <div class="book-detail-desc">
               <h3>简介</h3>
               <p>${current.description ? escapeHtml(current.description) : '暂无简介，可在下方搜索或手动填写。'}</p>
@@ -491,6 +518,197 @@ async function renderBookDetail(container) {
     }
   }
 }
+
+// ---------- 对话框与系列管理 ----------
+
+function dialogHost() {
+  let host = document.getElementById('dialog-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'dialog-host';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
+// 小对话框：标题、正文、底部操作按钮，正文里放表单
+function openDialog(opts) {
+  const host = dialogHost();
+  host.innerHTML = `
+    <div class="dialog-mask" data-dialog-mask>
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="${escapeAttr(opts.title)}">
+        <header class="dialog-head">
+          <h2>${escapeHtml(opts.title)}</h2>
+          <button class="dialog-close" data-dialog-close aria-label="关闭">×</button>
+        </header>
+        <div class="dialog-body">${opts.body || ''}</div>
+        <footer class="dialog-foot">${opts.actions || '<button class="btn" data-dialog-close>关闭</button>'}</footer>
+      </div>
+    </div>
+  `;
+  host.querySelector('[data-dialog-mask]').addEventListener('click', e => {
+    if (e.target.hasAttribute('data-dialog-mask')) closeDialog();
+  });
+  host.querySelectorAll('[data-dialog-close]').forEach(btn => btn.addEventListener('click', closeDialog));
+  document.body.classList.add('modal-open');
+  if (opts.onMount) opts.onMount(host);
+  const first = host.querySelector('input, select');
+  if (first) first.focus();
+}
+
+function closeDialog() {
+  const host = document.getElementById('dialog-host');
+  if (host) host.innerHTML = '';
+  document.body.classList.remove('modal-open');
+}
+
+// 系列列表在多个页面都要用，取一次存 state
+async function ensureSeriesList() {
+  try {
+    state.seriesList = await api('/api/series');
+  } catch (e) {
+    state.seriesList = state.seriesList || [];
+  }
+  return state.seriesList;
+}
+
+function seriesOptionHtml(currentId) {
+  const list = state.seriesList || [];
+  const options = list.map(s => `
+    <option value="${escapeAttr(s.id)}"${s.id === currentId ? ' selected' : ''}>${escapeHtml(s.title)}（${s.book_count} 本）</option>
+  `).join('');
+  return `
+    <option value=""${currentId ? '' : ' selected'}>单行本（不加入系列）</option>
+    ${options}
+    <option value="__new">＋ 新建系列…</option>
+  `;
+}
+
+// 把一本书移出当前系列：书和文件都保留，只是变成单行本
+function removeFromSeries(bookId) {
+  openDialog({
+    title: '移出系列',
+    body: '<p class="dialog-text">移出后这本书会变成单行本，书籍文件和阅读记录都会保留。</p>',
+    actions: `<button class="btn" data-dialog-close>取消</button>
+      <button class="btn btn-primary" id="dialog-confirm">移出系列</button>`,
+    onMount(host) {
+      host.querySelector('#dialog-confirm').addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await api('/api/books/' + bookId, { method: 'PUT', body: { series_id: null } });
+          closeDialog();
+          render();
+        } catch (err) {
+          closeDialog();
+          openDialog({
+            title: '移出失败',
+            body: `<p class="dialog-text">${escapeHtml(err.message)}</p>`
+          });
+        }
+      });
+    }
+  });
+}
+
+// 选择系列：移出、加入别的系列、新建系列都在这里完成
+async function openSeriesPicker(bookId) {
+  await ensureSeriesList();
+  const book = (state.books || []).find(b => b.id === bookId);
+  const currentId = book ? book.series_id : '';
+  openDialog({
+    title: '调整系列',
+    body: `
+      <p class="dialog-text">选一本书要归入的系列，也可以在这里新建一个。</p>
+      <div class="form-group">
+        <label for="series-pick">系列</label>
+        <select id="series-pick">${seriesOptionHtml(currentId)}</select>
+      </div>
+      <div class="form-group" id="series-new-wrap" hidden>
+        <label for="series-new">新系列名</label>
+        <input type="text" id="series-new" maxlength="60" placeholder="留空会建一个空白系列" />
+        <div class="upload-hint">空白系列显示为未命名系列，之后可以改名字</div>
+      </div>
+      <div id="series-dialog-msg"></div>
+    `,
+    actions: `<button class="btn" data-dialog-close>取消</button>
+      <button class="btn btn-primary" id="series-save">保存</button>`,
+    onMount(host) {
+      const pick = host.querySelector('#series-pick');
+      const wrap = host.querySelector('#series-new-wrap');
+      pick.addEventListener('change', () => {
+        wrap.hidden = pick.value !== '__new';
+        if (!wrap.hidden) host.querySelector('#series-new').focus();
+      });
+      host.querySelector('#series-save').addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          let seriesId = pick.value;
+          if (seriesId === '__new') {
+            const name = host.querySelector('#series-new').value.trim();
+            if (name.length > 60) throw new Error('系列名不能超过 60 个字符');
+            const created = await api('/api/series', { method: 'POST', body: { name } });
+            seriesId = created.id;
+          }
+          await api('/api/books/' + bookId, {
+            method: 'PUT',
+            body: { series_id: seriesId || null }
+          });
+          closeDialog();
+          render();
+        } catch (err) {
+          showMsg('series-dialog-msg', err.message, true);
+          btn.disabled = false;
+        }
+      });
+    }
+  });
+}
+
+// 重命名系列：改的是系列本身，系列下的所有书一起换名字
+async function openSeriesRename(seriesId) {
+  await ensureSeriesList();
+  const series = (state.seriesList || []).find(s => s.id === seriesId);
+  if (!series) return;
+  openDialog({
+    title: '重命名系列',
+    body: `
+      <p class="dialog-text">改完后，这个系列下的 ${series.book_count} 本书会一起显示新名字。</p>
+      <div class="form-group">
+        <label for="series-rename">系列名</label>
+        <input type="text" id="series-rename" maxlength="60" value="${escapeAttr(series.name || '')}" placeholder="留空则显示为未命名系列" />
+      </div>
+      <div id="series-dialog-msg"></div>
+    `,
+    actions: `<button class="btn" data-dialog-close>取消</button>
+      <button class="btn btn-primary" id="series-save">保存</button>`,
+    onMount(host) {
+      const input = host.querySelector('#series-rename');
+      const save = async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await api('/api/series/' + seriesId, { method: 'PUT', body: { name: input.value } });
+          closeDialog();
+          await ensureSeriesList();
+          render();
+        } catch (err) {
+          showMsg('series-dialog-msg', err.message, true);
+          btn.disabled = false;
+        }
+      };
+      host.querySelector('#series-save').addEventListener('click', save);
+      input.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          host.querySelector('#series-save').click();
+        }
+      });
+    }
+  });
+}
+
 
 // 通用：检索元数据并渲染候选列表
 async function searchMetadataList(query, resultsId, applyFn) {
@@ -591,7 +809,10 @@ async function renderBookEdit(container) {
   const bookId = currentId();
   container.innerHTML = topBar() + '<div class="container"><div class="loading"></div></div>';
   try {
-    const book = await api('/api/books/' + bookId, { method: 'GET' });
+    const [book] = await Promise.all([
+      api('/api/books/' + bookId, { method: 'GET' }),
+      ensureSeriesList()
+    ]);
     if (!book.can_edit) {
       container.innerHTML = topBar() + '<div class="container"><div class="message error">你没有修改这本书的权限</div></div>';
       return;
@@ -615,13 +836,25 @@ async function renderBookEdit(container) {
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label>系列名</label>
-                <input type="text" id="edit-series" value="${escapeAttr(book.series || '')}" placeholder='留空表示单行本' />
+                <label for="edit-series">系列</label>
+                <select id="edit-series">
+                  <option value="keep" selected>保持不变${book.series_id ? '：' + escapeHtml(seriesLabel(book.series)) : ''}</option>
+                  <option value="">设为单行本（移出系列）</option>
+                  ${(state.seriesList || []).map(s => `
+                    <option value="${escapeAttr(s.id)}"${s.id === book.series_id ? ' selected' : ''}>${escapeHtml(s.title)}（${s.book_count} 本）</option>
+                  `).join('')}
+                  <option value="__new">＋ 新建系列…</option>
+                </select>
               </div>
               <div class="form-group">
                 <label>卷号</label>
                 <input type="number" id="edit-volume" min="0" value="${escapeAttr(book.volume_number || 0)}" />
               </div>
+            </div>
+            <div class="form-group" id="edit-series-new-wrap" hidden>
+              <label for="edit-series-new">新系列名</label>
+              <input type="text" id="edit-series-new" maxlength="60" placeholder="留空会建一个空白系列" />
+              <div class="upload-hint">空白系列显示为未命名系列，之后可以改名字</div>
             </div>
             <div class="form-row">
               <div class="form-group">
@@ -656,6 +889,13 @@ async function renderBookEdit(container) {
       </div>
     `;
     document.getElementById('edit-form').addEventListener('submit', saveBookEdit);
+    // 选「新建系列」时才显示系列名输入框
+    const seriesPick = document.getElementById('edit-series');
+    const newWrap = document.getElementById('edit-series-new-wrap');
+    seriesPick.addEventListener('change', () => {
+      newWrap.hidden = seriesPick.value !== '__new';
+      if (!newWrap.hidden) document.getElementById('edit-series-new').focus();
+    });
   } catch (err) {
     container.innerHTML = topBar() + `<div class="container"><div class="message error">加载失败：${escapeHtml(err.message)}</div></div>`;
     if (err.message.includes('未登录') || err.message.includes('过期')) {
@@ -670,16 +910,26 @@ async function saveBookEdit(event) {
   const payload = {
     title: document.getElementById('edit-title').value,
     author: document.getElementById('edit-author').value,
-    series: document.getElementById('edit-series').value,
     volume_number: document.getElementById('edit-volume').value || '0',
     publish_year: document.getElementById('edit-year').value,
     publisher: document.getElementById('edit-publisher').value,
     isbn: document.getElementById('edit-isbn').value,
     description: document.getElementById('edit-description').value
   };
+
+  // 系列：保持不变就不传，选了单行本传 null，其余传系列 id 或先建新系列
+  const seriesPick = document.getElementById('edit-series').value;
   const coverUrl = document.getElementById('edit-cover').value.trim();
   if (coverUrl) payload.cover_url = coverUrl;
   try {
+    if (seriesPick === '__new') {
+      const name = document.getElementById('edit-series-new').value.trim();
+      if (name.length > 60) throw new Error('系列名不能超过 60 个字符');
+      const created = await api('/api/series', { method: 'POST', body: { name } });
+      payload.series_id = created.id;
+    } else if (seriesPick !== 'keep') {
+      payload.series_id = seriesPick || null;
+    }
     await api('/api/books/' + bookId, { method: 'PUT', body: payload });
     showMsg('edit-msg', '已保存，正在返回详情…', false);
     setTimeout(() => navigate('/book/' + bookId), 700);
@@ -701,8 +951,11 @@ async function removeCover() {
 
 // ---------- 上传 ----------
 
-function renderUpload(container) {
+async function renderUpload(container) {
   state.pendingCoverUrl = '';
+  container.innerHTML = topBar() + '<div class="container"><div class="loading"></div></div>';
+  await ensureSeriesList();
+  const namedSeries = (state.seriesList || []).filter(s => String(s.name || '').trim());
   container.innerHTML = topBar() + `
     <div class="container">
       <div class="panel panel-narrow">
@@ -745,8 +998,11 @@ function renderUpload(container) {
           <div class="form-row">
             <div class="form-group">
               <label>系列名</label>
-              <input type="text" id="series" placeholder='同一系列的书籍填同一个系列名' />
-              <div class="upload-hint">同一系列会自动归并为一部作品</div>
+              <input type="text" id="series" list="upload-series-options" placeholder='同一系列的书籍填同一个系列名' />
+              <datalist id="upload-series-options">
+                ${namedSeries.map(s => `<option value="${escapeAttr(s.name)}"></option>`).join('')}
+              </datalist>
+              <div class="upload-hint">同一系列会自动归并为一部作品，留空即单行本</div>
             </div>
             <div class="form-group">
               <label>卷号</label>
@@ -786,6 +1042,407 @@ function renderUpload(container) {
       showMsg('upload-msg', err.message, true);
     }
   });
+}
+
+// ---------- 批量导入 ----------
+
+// 导入支持的文件格式，和后端保持一致
+const IMPORT_EXTENSIONS = ['epub', 'pdf', 'txt', 'docx', 'mobi', 'azw3'];
+const IMPORT_CHUNK = 5;
+
+// 书名直接取原文件名：去掉扩展名，保留文件名里的其它文字
+function titleFromFile(name) {
+  const base = String(name || '').split(/[\\/]/).pop();
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return stem.trim() || '未命名文档';
+}
+
+function importExtOf(name) {
+  const base = String(name || '').split(/[\\/]/).pop();
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+}
+
+// 同名判断忽略大小写和多余空白，和后端 titleKey 保持一致
+function normalizeTitle(title) {
+  return String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+async function renderImport(container) {
+  state.importFiles = [];
+  state.importBusy = false;
+  container.innerHTML = topBar() + '<div class="container" id="import-container"><div class="loading"></div></div>';
+  try {
+    const [books, series] = await Promise.all([
+      api('/api/books', { method: 'GET' }),
+      api('/api/series', { method: 'GET' })
+    ]);
+    state.books = books;
+    state.seriesList = series;
+    paintImportPage();
+  } catch (err) {
+    container.innerHTML = topBar() + `<div class="container"><div class="message error">加载失败：${escapeHtml(err.message)}</div></div>`;
+    if (err.message.includes('未登录') || err.message.includes('过期')) logout();
+  }
+}
+
+function paintImportPage() {
+  const container = document.getElementById('import-container');
+  if (!container) return;
+  // 空白系列没有名字，在导入页里分不清，只列已命名的系列
+  const namedSeries = (state.seriesList || []).filter(s => String(s.name || '').trim());
+  const seriesOptions = namedSeries.map(s => `
+    <option value="${escapeAttr(s.id)}">${escapeHtml(s.title)}（${s.book_count} 本）</option>
+  `).join('');
+
+  container.innerHTML = `
+    <div class="detail-topbar">
+      <button class="btn" onclick="navigate('/')">← 返回书架</button>
+    </div>
+
+    <div class="panel import-panel">
+      <div class="panel-title">批量导入</div>
+      <div id="import-msg"></div>
+
+      <div class="import-drop" id="import-drop">
+        <input type="file" id="import-input" accept=".epub,.pdf,.txt,.docx,.mobi,.azw3" multiple hidden />
+        <button type="button" class="btn btn-primary" id="import-pick">选择文件</button>
+        <p class="import-drop-hint">一次选中多本，也可以把文件拖到这里</p>
+        <p class="upload-hint">支持 EPUB、PDF、TXT、DOCX、MOBI、AZW3，单本不超过 100 MB；书名直接取原文件名</p>
+      </div>
+
+      <div id="import-files"></div>
+
+      <fieldset class="account-fieldset import-series">
+        <legend>导入到哪个系列</legend>
+        <label class="radio-row">
+          <input type="radio" name="import-series-mode" value="new" checked />
+          <span>新建系列<em>默认新建一个空白系列，导入后可以改名</em></span>
+        </label>
+        <div class="import-sub" id="import-new-name">
+          <input type="text" id="import-series-name" maxlength="60" placeholder="系列名，留空就是一个空白系列" />
+        </div>
+        <label class="radio-row">
+          <input type="radio" name="import-series-mode" value="existing"${seriesOptions ? '' : ' disabled'} />
+          <span>加入已有系列<em>${seriesOptions ? '把这次导入的书放进现有系列' : '还没有已命名的系列'}</em></span>
+        </label>
+        <div class="import-sub" id="import-existing" hidden>
+          <select id="import-series-id">
+            ${seriesOptions || '<option value="">还没有已命名的系列</option>'}
+          </select>
+        </div>
+        <label class="radio-row">
+          <input type="radio" name="import-series-mode" value="none" />
+          <span>不加入系列<em>每本书都是单行本</em></span>
+        </label>
+      </fieldset>
+
+      <div class="import-actions">
+        <button type="button" class="btn btn-primary" id="import-start" disabled>开始导入</button>
+        <span class="import-count" id="import-count">还没有选择文件</span>
+      </div>
+
+      <div class="import-progress" id="import-progress" hidden>
+        <div class="import-progress-bar" id="import-progress-bar"></div>
+      </div>
+
+      <div id="import-result"></div>
+    </div>
+  `;
+  bindImportPage();
+  paintImportFiles();
+}
+
+function bindImportPage() {
+  const input = document.getElementById('import-input');
+  const pick = document.getElementById('import-pick');
+  const drop = document.getElementById('import-drop');
+
+  if (pick && input) pick.addEventListener('click', () => input.click());
+
+  if (input) {
+    input.addEventListener('change', () => {
+      // 每次重新选择都替换整批，避免和上一次的文件混在一起
+      state.importFiles = Array.from(input.files || []);
+      paintImportFiles();
+    });
+  }
+
+  // 拖拽导入：直接收下文件对象，不再经过 input
+  if (drop) {
+    ['dragenter', 'dragover'].forEach(type => {
+      drop.addEventListener(type, e => {
+        e.preventDefault();
+        drop.classList.add('dragging');
+      });
+    });
+    ['dragleave', 'drop'].forEach(type => {
+      drop.addEventListener(type, e => {
+        e.preventDefault();
+        drop.classList.remove('dragging');
+      });
+    });
+    drop.addEventListener('drop', e => {
+      const dropped = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (!dropped.length) return;
+      state.importFiles = dropped;
+      paintImportFiles();
+    });
+  }
+
+  const fileList = document.getElementById('import-files');
+  if (fileList) {
+    fileList.addEventListener('click', e => {
+      const btn = e.target.closest('[data-remove-file]');
+      if (!btn || state.importBusy) return;
+      const index = parseInt(btn.dataset.removeFile, 10);
+      state.importFiles = state.importFiles.filter((_, i) => i !== index);
+      paintImportFiles();
+    });
+  }
+
+  document.querySelectorAll('input[name="import-series-mode"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+      const mode = document.querySelector('input[name="import-series-mode"]:checked').value;
+      const newName = document.getElementById('import-new-name');
+      const existing = document.getElementById('import-existing');
+      if (newName) newName.hidden = mode !== 'new';
+      if (existing) existing.hidden = mode !== 'existing';
+    });
+  });
+
+  const start = document.getElementById('import-start');
+  if (start) start.addEventListener('click', startImport);
+}
+
+// 逐本判断：能不能导入、是否和书架里的书同名、批内是否重名
+function analyzeImportFiles() {
+  const existing = new Set((state.books || []).map(b => normalizeTitle(b.title)));
+  const seen = new Set();
+  return state.importFiles.map((file, index) => {
+    const title = titleFromFile(file.name);
+    const key = normalizeTitle(title);
+    const supported = IMPORT_EXTENSIONS.includes(importExtOf(file.name));
+    const dupExisting = supported && existing.has(key);
+    const dupInBatch = supported && seen.has(key);
+    if (supported) seen.add(key);
+    return { file, index, title, supported, dupExisting, dupInBatch };
+  });
+}
+
+function paintImportFiles() {
+  const box = document.getElementById('import-files');
+  const count = document.getElementById('import-count');
+  const start = document.getElementById('import-start');
+  if (!box) return;
+
+  const rows = analyzeImportFiles();
+  if (!rows.length) {
+    box.innerHTML = '';
+    if (count) count.textContent = '还没有选择文件';
+    if (start) start.disabled = true;
+    return;
+  }
+
+  const supported = rows.filter(r => r.supported);
+  const duplicate = supported.filter(r => r.dupExisting || r.dupInBatch);
+  const unsupported = rows.length - supported.length;
+  const summary = [`已选 ${rows.length} 个文件`];
+  if (supported.length) summary.push(`可导入 ${supported.length} 本`);
+  if (duplicate.length) summary.push(`${duplicate.length} 本同名`);
+  if (unsupported) summary.push(`${unsupported} 个格式不支持`);
+  if (count) count.textContent = summary.join('，');
+  if (start) start.disabled = supported.length === 0 || state.importBusy;
+
+  box.innerHTML = `
+    <ul class="import-file-list">
+      ${rows.map(row => `
+        <li class="import-file${row.supported ? '' : ' unsupported'}">
+          <span class="import-file-format">${escapeHtml(importExtOf(row.file.name).toUpperCase() || '—')}</span>
+          <span class="import-file-body">
+            <span class="import-file-title">${escapeHtml(row.title)}</span>
+            <span class="import-file-name">${escapeHtml(row.file.name)}</span>
+          </span>
+          <span class="import-file-flags">
+            ${row.dupExisting || row.dupInBatch ? '<span class="import-flag">同名</span>' : ''}
+            ${row.supported ? '' : '<span class="import-flag import-flag-warn">不支持</span>'}
+          </span>
+          <button type="button" class="import-file-remove" data-remove-file="${row.index}" aria-label="移除这个文件">×</button>
+        </li>
+      `).join('')}
+    </ul>
+    ${duplicate.length ? `<p class="import-note">同名书籍会在导入时提醒你确认，可以跳过，也可以仍然导入。</p>` : ''}
+  `;
+}
+
+// 点「开始导入」：先算出同名项，有同名就先弹窗确认
+function startImport() {
+  if (state.importBusy) return;
+  const rows = analyzeImportFiles().filter(r => r.supported);
+  if (!rows.length) {
+    showMsg('import-msg', '请先选择要导入的文件', true);
+    return;
+  }
+  const duplicates = rows.filter(r => r.dupExisting || r.dupInBatch);
+  if (duplicates.length) {
+    openDuplicateDialog(duplicates);
+    return;
+  }
+  runImport('skip');
+}
+
+function openDuplicateDialog(duplicates) {
+  const shown = duplicates.slice(0, 8).map(r => `<li>${escapeHtml(r.title)}</li>`).join('');
+  const rest = duplicates.length > 8 ? `<p class="dialog-text">还有 ${duplicates.length - 8} 本同名，未在这里列出。</p>` : '';
+  openDialog({
+    title: '发现同名书籍',
+    body: `
+      <p class="dialog-text">有 ${duplicates.length} 本书同名，有的和书架里已有的书重名，有的在这批文件里重复：</p>
+      <ul class="dialog-list">${shown}</ul>
+      ${rest}
+      <p class="dialog-text">可以跳过这些同名书籍，也可以仍然全部导入。</p>
+    `,
+    actions: `
+      <button class="btn" data-dialog-close>取消</button>
+      <button class="btn" id="dup-skip">跳过重名</button>
+      <button class="btn btn-primary" id="dup-import">仍然导入</button>
+    `,
+    onMount(host) {
+      host.querySelector('#dup-skip').addEventListener('click', () => {
+        closeDialog();
+        runImport('skip');
+      });
+      host.querySelector('#dup-import').addEventListener('click', () => {
+        closeDialog();
+        runImport('import');
+      });
+    }
+  });
+}
+
+function importSeriesChoice() {
+  const checked = document.querySelector('input[name="import-series-mode"]:checked');
+  const mode = checked ? checked.value : 'new';
+  if (mode === 'existing') {
+    const pick = document.getElementById('import-series-id');
+    return { mode, seriesId: pick ? pick.value : '' };
+  }
+  const nameInput = document.getElementById('import-series-name');
+  return { mode, seriesName: nameInput ? nameInput.value.trim() : '' };
+}
+
+// 分批上传，每批 5 本，进度条按已处理数量推进
+async function runImport(duplicateMode) {
+  const rows = analyzeImportFiles().filter(r => r.supported);
+  if (!rows.length) return;
+
+  const choice = importSeriesChoice();
+  if (choice.mode === 'existing' && !choice.seriesId) {
+    showMsg('import-msg', '请选择要加入的系列', true);
+    return;
+  }
+  if (choice.seriesName && choice.seriesName.length > 60) {
+    showMsg('import-msg', '系列名不能超过 60 个字符', true);
+    return;
+  }
+
+  state.importBusy = true;
+  const startBtn = document.getElementById('import-start');
+  const progress = document.getElementById('import-progress');
+  const bar = document.getElementById('import-progress-bar');
+  if (startBtn) startBtn.disabled = true;
+  if (progress) progress.hidden = false;
+  if (bar) bar.style.width = '0%';
+
+  let imported = [];
+  let skipped = [];
+  let series = null;
+  let failed = 0;
+  let lastError = '';
+  // 分批上传时，后续批次沿用第一批建好的系列，避免建出多个空白系列
+  let targetSeriesId = choice.mode === 'existing' ? choice.seriesId : '';
+
+  try {
+    for (let i = 0; i < rows.length; i += IMPORT_CHUNK) {
+      const chunk = rows.slice(i, i + IMPORT_CHUNK);
+      const formData = new FormData();
+      chunk.forEach(row => formData.append('files', row.file, row.file.name));
+      formData.append('series_mode', targetSeriesId ? 'existing' : choice.mode);
+      if (targetSeriesId) formData.append('series_id', targetSeriesId);
+      if (!targetSeriesId && choice.mode === 'new') formData.append('series_name', choice.seriesName);
+      formData.append('duplicate_mode', duplicateMode);
+
+      try {
+        const data = await api('/api/books/import', { method: 'POST', body: formData });
+        imported = imported.concat(data.imported || []);
+        skipped = skipped.concat(data.skipped || []);
+        if (data.series) {
+          series = data.series;
+          if (!targetSeriesId) targetSeriesId = data.series.id;
+        }
+      } catch (err) {
+        failed += chunk.length;
+        lastError = err.message;
+      }
+
+      const done = Math.min(i + chunk.length, rows.length);
+      if (bar) bar.style.width = Math.round((done / rows.length) * 100) + '%';
+      showMsg('import-msg', `正在导入 ${done} / ${rows.length} 本…`, false);
+    }
+
+    state.importFiles = [];
+    paintImportFiles();
+    paintImportResult({ imported, skipped, series, failed, lastError, duplicateMode });
+    showMsg('import-msg', `导入完成：成功 ${imported.length} 本`, false);
+
+    // 结果出来后刷新书架与系列，后续再导入时同名判断才准确
+    try {
+      const [books, seriesList] = await Promise.all([api('/api/books'), api('/api/series')]);
+      state.books = books;
+      state.seriesList = seriesList;
+    } catch (e) {}
+  } catch (err) {
+    showMsg('import-msg', '导入失败：' + err.message, true);
+  } finally {
+    state.importBusy = false;
+    if (startBtn) startBtn.disabled = state.importFiles.length === 0;
+    if (progress) progress.hidden = true;
+    if (bar) bar.style.width = '0%';
+  }
+}
+
+function paintImportResult(result) {
+  const box = document.getElementById('import-result');
+  if (!box) return;
+  const imported = result.imported || [];
+  const skipped = result.skipped || [];
+  const dupCount = skipped.filter(s => s.reason === '同名').length;
+  const unsupported = skipped.filter(s => s.reason === '格式不支持').length;
+
+  const summary = [`成功导入 ${imported.length} 本`];
+  if (dupCount) summary.push(`跳过同名 ${dupCount} 本`);
+  if (unsupported) summary.push(`格式不支持 ${unsupported} 个`);
+  if (result.failed) summary.push(`${result.failed} 本上传失败`);
+  if (result.failed && result.lastError) summary.push(`原因：${result.lastError}`);
+
+  const first = imported[0];
+  box.innerHTML = `
+    <div class="import-result">
+      <div class="import-result-title">${escapeHtml(summary.join('，'))}</div>
+      ${result.series ? `<p class="import-result-line">已放进系列「${escapeHtml(result.series.title)}」，共 ${result.series.book_count} 本；可以在书籍详情里改名，或把书移出系列。</p>` : ''}
+      ${dupCount ? '<p class="import-result-line">同名书籍已跳过；想保留的话，可以重新选择这些文件并选择「仍然导入」。</p>' : ''}
+      ${imported.length ? `
+        <ul class="import-result-list">
+          ${imported.slice(0, 20).map(b => `<li>${escapeHtml(b.title)}</li>`).join('')}
+        </ul>
+      ` : ''}
+      <div class="import-result-actions">
+        ${first ? `<button class="btn btn-primary" onclick="navigate('/book/${first.id}')">查看导入的书籍</button>` : ''}
+        <button class="btn" onclick="navigate('/')">回到书架</button>
+      </div>
+    </div>
+  `;
 }
 
 // ---------- 账户中心 ----------
@@ -1519,7 +2176,9 @@ document.addEventListener('click', event => {
 
 // Esc 关闭弹窗
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') closeCollectionModal();
+  if (event.key !== 'Escape') return;
+  closeCollectionModal();
+  closeDialog();
 });
 
 window.addEventListener('hashchange', render);
